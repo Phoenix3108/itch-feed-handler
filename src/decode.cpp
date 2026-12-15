@@ -31,18 +31,83 @@ AddOrder decodeAdd(const std::vector<char>& msg)
     AddOrder a;
     a.timestamp = readBE(msg, 5, 6);
     a.orderRef = readBE(msg, 11, 8);
-    a.side = (char)readBE(msg, 19, 1);
+    a.side = (char)readBE(msg, 19, 1); // can also write as msg[19] directly;
     a.shares = (long long)readBE(msg, 20, 4);
     a.price = (long long)readBE(msg, 32, 4);
     a.stock = "";
     for (int i = 24; i < 32; i++)
     {
-        if (msg[i] == ' ') {
+        if (msg[i] == ' ') 
+        {
             break;
         }
         a.stock += msg[i];
     }
     return a;
+}
+
+struct DeleteOrder {
+    unsigned long long timestamp;
+    unsigned long long orderRef;
+};
+
+DeleteOrder decodeDelete(const std::vector<char>& msg)
+{
+    DeleteOrder d;
+    d.timestamp = readBE(msg, 5, 6);
+    d.orderRef = readBE(msg, 11, 8);
+    return d;
+}
+
+struct ExecuteOrder {
+    unsigned long long timestamp;
+    unsigned long long orderRef;
+    long long executedShares;
+    unsigned long long matchNumber;
+};
+
+ExecuteOrder decodeExecute(const std::vector<char> &msg)
+{
+    ExecuteOrder e;
+    e.timestamp = readBE(msg, 5, 6);
+    e.orderRef = readBE(msg, 11, 8);
+    e. executedShares = (long long)readBE(msg, 19, 4);
+    e.matchNumber = readBE(msg, 23, 8);
+    return e;
+}
+
+struct CancelOrder {
+    unsigned long long timestamp;
+    unsigned long long orderRef;
+    long long cancelledShares;
+};
+
+CancelOrder decodeCancel(const std::vector<char> &msg)
+{
+    CancelOrder c;
+    c.timestamp = readBE(msg, 5, 6);
+    c.orderRef = readBE(msg, 11, 8);
+    c.cancelledShares = (long long)readBE(msg, 19, 4);
+    return c;
+}   
+
+struct ReplaceOrder {
+    unsigned long long timestamp;
+    unsigned long long oldOrderRef;
+    unsigned long long newOrderRef;
+    long long shares;
+    long long price;
+};
+
+ReplaceOrder decodeReplace(const std::vector<char> &msg)
+{
+    ReplaceOrder r;
+    r.timestamp = readBE(msg, 5, 6);
+    r.oldOrderRef = readBE(msg, 11, 8);
+    r.newOrderRef = readBE(msg, 19, 8);
+    r.shares = (long long)readBE(msg, 27, 4);
+    r.price = (long long)readBE(msg, 31, 4);
+    return r;
 }
 
 int main(int argc, char* argv[])
@@ -61,6 +126,10 @@ int main(int argc, char* argv[])
 
     long long msgNumber = 0;
     long long addCount = 0;
+    long long execCount = 0;
+    long long cancelCount = 0;
+    long long deleteCount = 0;
+    long long replaceCount = 0;
 
     while (true)
     {
@@ -102,6 +171,48 @@ int main(int argc, char* argv[])
                         << " " << a.shares
                         << " " << a.stock
                         << " @ " << a.price / 10000.0 << "\n";
+            }
+        }
+        else if (msg[0] == 'E')
+        {
+            execCount++;
+            if (execCount <= 3)
+            {
+                ExecuteOrder e = decodeExecute(msg);
+                std::cout << "EXEC id=" << e.orderRef
+                          << " shares=" << e.executedShares
+                          << " match=" << e.matchNumber << "\n";
+            }
+        }
+        else if (msg[0] == 'X')
+        {
+            cancelCount++;
+            if (cancelCount <= 3)
+            {
+                CancelOrder c = decodeCancel(msg);
+                std::cout << "CANCEL id=" << c.orderRef
+                          << " shares=" << c.cancelledShares << "\n";
+            }
+        }
+        else if (msg[0] == 'D')
+        {
+            deleteCount++;
+            if (deleteCount <= 3)
+            {
+                DeleteOrder d = decodeDelete(msg);
+                std::cout << "DELETE id=" << d.orderRef << "\n";
+            }
+        }
+        else if (msg[0] == 'U')
+        {
+            replaceCount++;
+            if (replaceCount <= 3)
+            {
+                ReplaceOrder r = decodeReplace(msg);
+                std::cout << "REPLACE old=" << r.oldOrderRef
+                          << " new=" << r.newOrderRef
+                          << " shares=" << r.shares
+                          << " @ " << r.price / 10000.0 << "\n";
             }
         }
     }
