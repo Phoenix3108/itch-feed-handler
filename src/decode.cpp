@@ -2,21 +2,22 @@
 #include <fstream>
 #include <vector>
 #include <string>
+#include <unordered_set>
 
 // Reads `size` bytes starting at msg[offset] as one big-endian number.
 unsigned long long readBE(const std::vector<char>& msg, int offset, int size)
 {
     unsigned long long value = 0;
-    // your loop here: for each of the `size` bytes, value = value * 256 + that byte
-    for(int i=0;i<size;i++)
+    for (int i = 0; i < size; i++)
     {
-        unsigned char b=static_cast<unsigned char>(msg[offset+i]);
+        unsigned char b = static_cast<unsigned char>(msg[offset + i]);
         value *= 256;
         value += b;
     }
     return value;
 }
 
+// 'A' = Add Order (anonymous), 36 bytes
 struct AddOrder {
     unsigned long long timestamp;   // 6 bytes: too big for int
     unsigned long long orderRef;    // 8 bytes: the order's ID
@@ -31,13 +32,13 @@ AddOrder decodeAdd(const std::vector<char>& msg)
     AddOrder a;
     a.timestamp = readBE(msg, 5, 6);
     a.orderRef = readBE(msg, 11, 8);
-    a.side = (char)readBE(msg, 19, 1); // can also write as msg[19] directly;
+    a.side = msg[19];
     a.shares = (long long)readBE(msg, 20, 4);
     a.price = (long long)readBE(msg, 32, 4);
     a.stock = "";
     for (int i = 24; i < 32; i++)
     {
-        if (msg[i] == ' ') 
+        if (msg[i] == ' ')
         {
             break;
         }
@@ -46,6 +47,25 @@ AddOrder decodeAdd(const std::vector<char>& msg)
     return a;
 }
 
+// 'F' = Add Order with MPID Attribution: same as 'A' + 4-letter firm code at offset 36, 40 bytes
+struct AddOrderMPID {
+    AddOrder a;
+    std::string MPID;
+};
+
+AddOrderMPID decodeAddMPID(const std::vector<char>& msg)
+{
+    AddOrderMPID f;
+    f.a = decodeAdd(msg);
+    f.MPID = "";
+    for (int i = 36; i < 40; ++i)
+    {
+        f.MPID += msg[i];
+    }
+    return f;
+}
+
+// 'D' = Order Delete, 19 bytes
 struct DeleteOrder {
     unsigned long long timestamp;
     unsigned long long orderRef;
@@ -59,38 +79,41 @@ DeleteOrder decodeDelete(const std::vector<char>& msg)
     return d;
 }
 
+// 'E' = Order Executed, 31 bytes
 struct ExecuteOrder {
     unsigned long long timestamp;
     unsigned long long orderRef;
     long long executedShares;
-    unsigned long long matchNumber;
+    unsigned long long matchNumber;   // 8-byte number: the trade's ID
 };
 
-ExecuteOrder decodeExecute(const std::vector<char> &msg)
+ExecuteOrder decodeExecute(const std::vector<char>& msg)
 {
     ExecuteOrder e;
     e.timestamp = readBE(msg, 5, 6);
     e.orderRef = readBE(msg, 11, 8);
-    e. executedShares = (long long)readBE(msg, 19, 4);
+    e.executedShares = (long long)readBE(msg, 19, 4);
     e.matchNumber = readBE(msg, 23, 8);
     return e;
 }
 
+// 'X' = Order Cancel (partial), 23 bytes
 struct CancelOrder {
     unsigned long long timestamp;
     unsigned long long orderRef;
     long long cancelledShares;
 };
 
-CancelOrder decodeCancel(const std::vector<char> &msg)
+CancelOrder decodeCancel(const std::vector<char>& msg)
 {
     CancelOrder c;
     c.timestamp = readBE(msg, 5, 6);
     c.orderRef = readBE(msg, 11, 8);
     c.cancelledShares = (long long)readBE(msg, 19, 4);
     return c;
-}   
+}
 
+// 'U' = Order Replace, 35 bytes
 struct ReplaceOrder {
     unsigned long long timestamp;
     unsigned long long oldOrderRef;
@@ -99,7 +122,7 @@ struct ReplaceOrder {
     long long price;
 };
 
-ReplaceOrder decodeReplace(const std::vector<char> &msg)
+ReplaceOrder decodeReplace(const std::vector<char>& msg)
 {
     ReplaceOrder r;
     r.timestamp = readBE(msg, 5, 6);
@@ -110,10 +133,24 @@ ReplaceOrder decodeReplace(const std::vector<char> &msg)
     return r;
 }
 
+// If id was never added, count it and print the first few.
+void checkKnown(const std::unordered_set<unsigned long long>& seen,
+                unsigned long long id, char type, long long& unknownRefs)
+{
+    if (seen.find(id) == seen.end())
+    {
+        unknownRefs++;
+        if (unknownRefs <= 5)
+        {
+            std::cout << "UNKNOWN id=" << id << " in a " << type << " message\n";
+        }
+    }
+}
+
 int main(int argc, char* argv[])
 {
     if (argc < 2) {
-        std::cout << "usage: ./count_types <file>\n";
+        std::cout << "usage: ./decode <file>\n";
         return 1;
     }
     std::ifstream in(argv[1], std::ios::binary);   // argv[1] = file path from the command line
@@ -124,12 +161,15 @@ int main(int argc, char* argv[])
 
     std::vector<long long> counts(256, 0);
 
-    long long msgNumber = 0;
     long long addCount = 0;
+    long long fCount = 0;
     long long execCount = 0;
     long long cancelCount = 0;
     long long deleteCount = 0;
     long long replaceCount = 0;
+
+    std::unordered_set<unsigned long long> seen;   // every order ID that was added
+    long long unknownRefs = 0;
 
     while (true)
     {
@@ -157,28 +197,43 @@ int main(int argc, char* argv[])
         unsigned char type = static_cast<unsigned char>(msg[0]);
         counts[type]++;
 
-        msgNumber++;
-
-        // test readBE on the first 3 messages only
+        // 4. decode the order messages: remember added IDs, check the others
         if (msg[0] == 'A')
         {
             addCount++;
+            AddOrder a = decodeAdd(msg);
+            seen.insert(a.orderRef);
             if (addCount <= 5)
             {
-                AddOrder a = decodeAdd(msg);
                 std::cout << "ADD id=" << a.orderRef
-                        << " " << a.side
-                        << " " << a.shares
-                        << " " << a.stock
-                        << " @ " << a.price / 10000.0 << "\n";
+                          << " " << a.side
+                          << " " << a.shares
+                          << " " << a.stock
+                          << " @ " << a.price / 10000.0 << "\n";
+            }
+        }
+        else if (msg[0] == 'F')
+        {
+            fCount++;
+            AddOrderMPID f = decodeAddMPID(msg);
+            seen.insert(f.a.orderRef);
+            if (fCount <= 3)
+            {
+                std::cout << "ADD-F id=" << f.a.orderRef
+                          << " " << f.a.side
+                          << " " << f.a.shares
+                          << " " << f.a.stock
+                          << " @ " << f.a.price / 10000.0
+                          << " firm=" << f.MPID << "\n";
             }
         }
         else if (msg[0] == 'E')
         {
             execCount++;
+            ExecuteOrder e = decodeExecute(msg);
+            checkKnown(seen, e.orderRef, 'E', unknownRefs);
             if (execCount <= 3)
             {
-                ExecuteOrder e = decodeExecute(msg);
                 std::cout << "EXEC id=" << e.orderRef
                           << " shares=" << e.executedShares
                           << " match=" << e.matchNumber << "\n";
@@ -187,9 +242,10 @@ int main(int argc, char* argv[])
         else if (msg[0] == 'X')
         {
             cancelCount++;
+            CancelOrder c = decodeCancel(msg);
+            checkKnown(seen, c.orderRef, 'X', unknownRefs);
             if (cancelCount <= 3)
             {
-                CancelOrder c = decodeCancel(msg);
                 std::cout << "CANCEL id=" << c.orderRef
                           << " shares=" << c.cancelledShares << "\n";
             }
@@ -197,18 +253,21 @@ int main(int argc, char* argv[])
         else if (msg[0] == 'D')
         {
             deleteCount++;
+            DeleteOrder d = decodeDelete(msg);
+            checkKnown(seen, d.orderRef, 'D', unknownRefs);
             if (deleteCount <= 3)
             {
-                DeleteOrder d = decodeDelete(msg);
                 std::cout << "DELETE id=" << d.orderRef << "\n";
             }
         }
         else if (msg[0] == 'U')
         {
             replaceCount++;
+            ReplaceOrder r = decodeReplace(msg);
+            checkKnown(seen, r.oldOrderRef, 'U', unknownRefs);   // uses the old ID
+            seen.insert(r.newOrderRef);                           // creates a new ID
             if (replaceCount <= 3)
             {
-                ReplaceOrder r = decodeReplace(msg);
                 std::cout << "REPLACE old=" << r.oldOrderRef
                           << " new=" << r.newOrderRef
                           << " shares=" << r.shares
@@ -227,5 +286,7 @@ int main(int argc, char* argv[])
         }
     }
     std::cout << "Total messages: " << totmsgs << "\n";
+    std::cout << "Orders added (A + F + U new): " << seen.size() << "\n";
+    std::cout << "Unknown references: " << unknownRefs << "\n";
     return 0;
 }
