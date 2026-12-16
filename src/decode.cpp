@@ -202,6 +202,11 @@ int main(int argc, char* argv[])
 
     unsigned long long lastTs = 0;
 
+    int targetLocate = -1;          // -1 = not found yet
+    long long targetCount = 0;
+
+    std::vector<long long> perStock(65536, 0);   // order messages per locate
+
     while (true)
     {
         // 1. read the 2-byte length
@@ -228,6 +233,12 @@ int main(int argc, char* argv[])
         unsigned char type = static_cast<unsigned char>(msg[0]);
         counts[type]++;
         lastTs = readBE(msg, 5, 6);
+        int locate = readBE(msg, 1, 2);
+        char t = msg[0];
+        if (t == 'A' || t == 'F' || t == 'E' || t == 'X' || t == 'D' || t == 'U')
+        {
+            perStock[locate]++;
+        }
 
         // 4. decode the order messages: remember added IDs, check the others
         if (msg[0] == 'A')
@@ -242,6 +253,15 @@ int main(int argc, char* argv[])
                           << " " << a.shares
                           << " " << a.stock
                           << " @ " << a.price / 10000.0 << "\n";
+            }
+            if (locate == targetLocate)
+            {
+                targetCount++;
+                if (targetCount <= 30)
+                {
+                    std::cout << "[ARGX] ADD id=" << a.orderRef << " " << a.side << " "
+                            << a.shares << " @ " << a.price / 10000.0 << "\n";
+                }
             }
         }
         else if (msg[0] == 'F')
@@ -258,6 +278,19 @@ int main(int argc, char* argv[])
                           << " @ " << f.a.price / 10000.0
                           << " firm=" << f.MPID << "\n";
             }
+            if (locate == targetLocate)
+            {
+                targetCount++;
+                if (targetCount <= 30)
+                {
+                    std::cout << "[ARGX] ADD-F id=" << f.a.orderRef
+                          << " " << f.a.side
+                          << " " << f.a.shares
+                          << " " << f.a.stock
+                          << " @ " << f.a.price / 10000.0
+                          << " firm=" << f.MPID << "\n";
+                }
+            }
         }
         else if (msg[0] == 'E')
         {
@@ -270,6 +303,16 @@ int main(int argc, char* argv[])
                           << " shares=" << e.executedShares
                           << " match=" << e.matchNumber << "\n";
             }
+            if (locate == targetLocate)
+            {
+                targetCount++;
+                if (targetCount <= 30)
+                {
+                    std::cout << "[ARGX] EXEC id=" << e.orderRef
+                          << " shares=" << e.executedShares
+                          << " match=" << e.matchNumber << "\n";
+                }
+            }
         }
         else if (msg[0] == 'X')
         {
@@ -281,6 +324,15 @@ int main(int argc, char* argv[])
                 std::cout << "CANCEL id=" << c.orderRef
                           << " shares=" << c.cancelledShares << "\n";
             }
+            if (locate == targetLocate)
+            {
+                targetCount++;
+                if (targetCount <= 30)
+                {
+                    std::cout << "[ARGX] CANCEL id=" << c.orderRef
+                          << " shares=" << c.cancelledShares << "\n";
+                }
+            }
         }
         else if (msg[0] == 'D')
         {
@@ -290,6 +342,14 @@ int main(int argc, char* argv[])
             if (deleteCount <= 3)
             {
                 std::cout << "DELETE id=" << d.orderRef << "\n";
+            }
+            if (locate == targetLocate)
+            {
+                targetCount++;
+                if (targetCount <= 30)
+                {
+                    std::cout << "[ARGX] DELETE id=" << d.orderRef << "\n";
+                }
             }
         }
         else if (msg[0] == 'U')
@@ -305,11 +365,23 @@ int main(int argc, char* argv[])
                           << " shares=" << r.shares
                           << " @ " << r.price / 10000.0 << "\n";
             }
+            if (locate == targetLocate)
+            {
+                targetCount++;
+                if (targetCount <= 30)
+                {
+                    std::cout << "[ARGX] REPLACE old=" << r.oldOrderRef
+                          << " new=" << r.newOrderRef
+                          << " shares=" << r.shares
+                          << " @ " << r.price / 10000.0 << "\n";
+                }
+            }
         }
         else if (msg[0] == 'R')
         {
             StockDir r = decodeStockDir(msg);
             stockName[r.locate] = r.stock;
+            if (r.stock == "ARGX") targetLocate = r.locate;
             if(r.authenticity == 'T')
                 teststocks++;
         }
@@ -346,5 +418,19 @@ int main(int argc, char* argv[])
     int m = (secs % 3600) / 60;
     int s = secs % 60;
     std::cout << "Slice ends at " << h << ":" << m << ":" << s << "\n";
+
+    std::cout << "ARGX messages:" << targetCount << "\n";
+    std::vector<long long> left = perStock;   // a copy we can change
+    for (int k = 0; k < 10; k++)
+    {
+        int best = 0;
+        for (int i = 1; i < 65536; i++)
+        {
+            if (left[i] > left[best]) best = i;
+        }
+        std::cout << k + 1 << ". " << stockName[best] << " (locate " << best << "): "
+                << left[best] << " order messages\n";
+        left[best] = -1;
+    }
     return 0;
 }
