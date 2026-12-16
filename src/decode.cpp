@@ -207,6 +207,8 @@ int main(int argc, char* argv[])
 
     std::vector<long long> perStock(65536, 0);   // order messages per locate
 
+    std::vector<char> msg(65536);//using msg vector outside so that we don't have to allocate and de-allocate memory for every message 
+
     while (true)
     {
         // 1. read the 2-byte length
@@ -223,7 +225,6 @@ int main(int argc, char* argv[])
         }
 
         // 2. read the message itself
-        std::vector<char> msg(length);
         in.read(msg.data(), length);
         if (in.gcount() < length) {
             break;   // last message is chopped (file was cut mid-message)
