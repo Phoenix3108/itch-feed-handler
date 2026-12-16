@@ -411,7 +411,7 @@ int main(int argc, char* argv[])
     std::cout << "Unknown references: " << unknownRefs << "\n";
     std::cout << "Stock[1] = " << stockName[1] << "\n";
     std::cout << "Stock[2] = " << stockName[2] << "\n";
-    std::cout << "Test messages = " << teststocks << "\n";
+    std::cout << "Test stocks = " << teststocks << "\n";
 
     unsigned long long secs = lastTs / 1000000000;   // whole seconds
     int h = secs / 3600;
@@ -428,6 +428,7 @@ int main(int argc, char* argv[])
         {
             if (left[i] > left[best]) best = i;
         }
+        if (left[best] <= 0) break;   // fewer than 10 stocks had order messages
         std::cout << k + 1 << ". " << stockName[best] << " (locate " << best << "): "
                 << left[best] << " order messages\n";
         left[best] = -1;
