@@ -132,6 +132,32 @@ ReplaceOrder decodeReplace(const std::vector<char>& msg)
     r.price = (long long)readBE(msg, 31, 4);
     return r;
 }
+// 'R' = Stock Directory, 39 bytes
+struct StockDir {
+    int locate;
+    std::string stock;
+    long long roundLot;
+    char authenticity;
+};
+
+StockDir decodeStockDir(const std::vector<char>& msg)
+{
+    StockDir r;
+    r.locate = readBE(msg, 1, 2);
+    r.stock = "";
+    for(int i = 11; i < 19; ++i)
+    {
+        if (msg[i] == ' ')
+        {
+            break;
+        }
+        r.stock += msg[i];
+    }
+    r.roundLot = readBE(msg, 21, 4);
+    r.authenticity = msg[29];
+    return r;
+}
+
 
 // If id was never added, count it and print the first few.
 void checkKnown(const std::unordered_set<unsigned long long>& seen,
@@ -171,6 +197,11 @@ int main(int argc, char* argv[])
     std::unordered_set<unsigned long long> seen;   // every order ID that was added
     long long unknownRefs = 0;
 
+    std::vector<std::string> stockName(65536,"");
+    int teststocks = 0;
+
+    unsigned long long lastTs = 0;
+
     while (true)
     {
         // 1. read the 2-byte length
@@ -196,6 +227,7 @@ int main(int argc, char* argv[])
         // 3. count it by type (first byte of the message)
         unsigned char type = static_cast<unsigned char>(msg[0]);
         counts[type]++;
+        lastTs = readBE(msg, 5, 6);
 
         // 4. decode the order messages: remember added IDs, check the others
         if (msg[0] == 'A')
@@ -274,6 +306,23 @@ int main(int argc, char* argv[])
                           << " @ " << r.price / 10000.0 << "\n";
             }
         }
+        else if (msg[0] == 'R')
+        {
+            StockDir r = decodeStockDir(msg);
+            stockName[r.locate] = r.stock;
+            if(r.authenticity == 'T')
+                teststocks++;
+        }
+        else if (msg[0] == 'S')
+        {
+            unsigned long long ts = readBE(msg, 5, 6);   // nanoseconds since midnight
+            unsigned long long secs = ts / 1000000000;   // whole seconds
+            int h = secs / 3600;
+            int m = (secs % 3600) / 60;
+            int s = secs % 60;
+            std::cout << h << ":" << m << ":" << s << "\n";
+            std::cout << "Message code: " << msg[11] << "\n";
+        }
     }
 
     long long totmsgs = 0;
@@ -288,5 +337,14 @@ int main(int argc, char* argv[])
     std::cout << "Total messages: " << totmsgs << "\n";
     std::cout << "Orders added (A + F + U new): " << seen.size() << "\n";
     std::cout << "Unknown references: " << unknownRefs << "\n";
+    std::cout << "Stock[1] = " << stockName[1] << "\n";
+    std::cout << "Stock[2] = " << stockName[2] << "\n";
+    std::cout << "Test messages = " << teststocks << "\n";
+
+    unsigned long long secs = lastTs / 1000000000;   // whole seconds
+    int h = secs / 3600;
+    int m = (secs % 3600) / 60;
+    int s = secs % 60;
+    std::cout << "Slice ends at " << h << ":" << m << ":" << s << "\n";
     return 0;
 }
