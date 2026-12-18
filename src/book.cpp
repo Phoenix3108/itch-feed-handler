@@ -1,8 +1,11 @@
-// book.cpp - rebuild Nasdaq's live orders (layer 1: the order map).
+// book.cpp - rebuild Nasdaq's book.
+//   layer 1: order map    (order ID -> one order)
+//   layer 2: price levels (for each stock: price -> total shares, bids and asks)
 #include <iostream>
 #include <fstream>
 #include <vector>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include "itch.h"
 
@@ -17,15 +20,56 @@ struct Order {
 // A short name for the map type: order ID -> Order.
 using OrderMap = std::unordered_map<unsigned long long, Order>;
 
+// One side of one stock's book: price -> total shares resting at that price.
+// std::map keeps prices sorted: begin() = lowest price, rbegin() = highest price.
+using Levels = std::map<long long, long long>;
+
+// One stock's book: its bid levels and its ask levels.
+struct StockBook {
+    Levels bids;         // best bid = highest price = bids.rbegin()
+    Levels asks;         // best ask = lowest price  = asks.begin()
+};
+
 // Counters for things that should never happen in a correct feed + handler.
 struct Errors {
     long long unknownId = 0;     // E/C/X/D/U for an ID we don't have
     long long tooMany = 0;       // executed/cancelled more shares than the order has
     long long duplicateId = 0;   // Add for an ID that is already live
+    long long levelMissing = 0;  // tried to take shares from a level that doesn't have them
 };
 
-// A / F / U-new: put a new order into the map.
-void applyAdd(OrderMap& orders,
+// Picks the right side of a stock's book for an order's side.
+Levels& sideOf(StockBook& book, char side)
+{
+    if (side == 'B')
+        return book.bids;
+    return book.asks;
+}
+
+// Layer 2: put `shares` onto the level at `price`.
+void addToLevel(StockBook& book, char side, long long price, long long shares)
+{
+    Levels& levels = sideOf(book, side);
+    levels[price] += shares;     // a new price starts at 0, then gets the shares
+}
+
+// Layer 2: take `shares` off the level at `price`; remove the level if it reaches 0.
+void removeFromLevel(StockBook& book, char side, long long price, long long shares, Errors& err)
+{
+    Levels& level = sideOf(book, side);
+    Levels::iterator it = level.find(price);
+    if(it == level.end() || it->second < shares)
+    {
+        err.levelMissing++;
+        return;
+    }
+    it->second -= shares;
+    if(it->second == 0)level.erase(it);
+    return;
+}
+
+// A / F / U-new: put a new order into the map and onto its level.
+void applyAdd(OrderMap& orders, std::vector<StockBook>& books,
               unsigned long long id, int locate, char side,
               long long price, long long shares, Errors& err)
 {
@@ -40,10 +84,11 @@ void applyAdd(OrderMap& orders,
     o.price = price;
     o.shares = shares;
     orders[id] = o;
+    addToLevel(books[locate], side, price, shares);
 }
 
-// D: remove the order completely.
-void applyDelete(OrderMap& orders,
+// D: remove the order completely (all its remaining shares leave its level).
+void applyDelete(OrderMap& orders, std::vector<StockBook>& books,
                  unsigned long long id, Errors& err)
 {
     OrderMap::iterator it = orders.find(id);
@@ -52,49 +97,57 @@ void applyDelete(OrderMap& orders,
         err.unknownId++;
         return;
     }
+    removeFromLevel(books[it->second.locate], it->second.side, it->second.price, it->second.shares, err);
     orders.erase(it);
 }
 
-// E / C / X: take `shares` away from the order; erase it if nothing is left.
-void applyReduce(OrderMap& orders, unsigned long long id, long long shares, Errors& err)
+// E / C / X: take `shares` away from the order and its level; erase the order at 0.
+void applyReduce(OrderMap& orders, std::vector<StockBook>& books,
+                 unsigned long long id, long long shares, Errors& err)
 {
     OrderMap::iterator it = orders.find(id);
-    if(it == orders.end())
+    if (it == orders.end())
     {
         err.unknownId++;
         return;
     }
-    if(shares > it->second.shares)
+    if (shares > it->second.shares)
     {
         err.tooMany++;
+        removeFromLevel(books[it->second.locate], it->second.side, it->second.price, it->second.shares, err);
         orders.erase(it);
         return;
     }
+    removeFromLevel(books[it->second.locate], it->second.side, it->second.price, shares, err);
     it->second.shares -= shares;
-    if(it->second.shares == 0)orders.erase(it);
-    return;
+    if (it->second.shares == 0)
+    {
+        orders.erase(it);
+    }
 }
 
 // U: old order goes away; new order keeps the old locate + side, with new ID, shares, price.
-void applyReplace(OrderMap& orders, unsigned long long oldId, unsigned long long newId,
+void applyReplace(OrderMap& orders, std::vector<StockBook>& books,
+                  unsigned long long oldId, unsigned long long newId,
                   long long shares, long long price, Errors& err)
 {
     OrderMap::iterator it = orders.find(oldId);
-    if(it == orders.end())
+    if (it == orders.end())
     {
         err.unknownId++;
         return;
     }
     int locate = it->second.locate;
     char side = it->second.side;
+    removeFromLevel(books[locate], it->second.side, it->second.price, it->second.shares, err);
     orders.erase(it);
-    applyAdd(orders, newId, locate, side, price, shares, err);
+    applyAdd(orders, books, newId, locate, side, price, shares, err);
 }
 
 int main(int argc, char* argv[])
 {
     if (argc < 2) {
-        std::cout << "usage: ./book <file>\n";
+        std::cout << "usage: ./book <file> [stock]\n";
         return 1;
     }
     std::ifstream in(argv[1], std::ios::binary);
@@ -102,13 +155,18 @@ int main(int argc, char* argv[])
         std::cout << "cannot open file\n";
         return 1;
     }
+    std::string target = "ARGX";
+    if (argc >= 3) target = argv[2];
 
     OrderMap orders;
+    std::vector<StockBook> books(65536);
     Errors err;
     std::vector<std::string> stockName(65536, "");
     long long messages = 0;
-    long long peakLive = 0;
     std::vector<char> msg(65536);
+    std::vector<char> authenticity(65536, ' ');
+    std::vector<char> tradingState(65536, ' ');
+    std::vector<std::string> stateReason(65536, "");    
 
     while (true)
     {
@@ -127,63 +185,121 @@ int main(int argc, char* argv[])
         if (t == 'A')
         {
             AddOrder a = decodeAdd(msg);
-            applyAdd(orders, a.orderRef, locate, a.side, a.price, a.shares, err);
+            applyAdd(orders, books, a.orderRef, locate, a.side, a.price, a.shares, err);
         }
         else if (t == 'F')
         {
             AddOrderMPID f = decodeAddMPID(msg);
-            applyAdd(orders, f.a.orderRef, locate, f.a.side, f.a.price, f.a.shares, err);
+            applyAdd(orders, books, f.a.orderRef, locate, f.a.side, f.a.price, f.a.shares, err);
         }
         else if (t == 'E')
         {
             ExecuteOrder e = decodeExecute(msg);
-            applyReduce(orders, e.orderRef, e.executedShares, err);
+            applyReduce(orders, books, e.orderRef, e.executedShares, err);
         }
         else if (t == 'C')
         {
             ExecuteWithPrice c = decodeExecuteWithPrice(msg);
-            applyReduce(orders, c.e.orderRef, c.e.executedShares, err);
+            applyReduce(orders, books, c.e.orderRef, c.e.executedShares, err);
         }
         else if (t == 'X')
         {
             CancelOrder c = decodeCancel(msg);
-            applyReduce(orders, c.orderRef, c.cancelledShares, err);
+            applyReduce(orders, books, c.orderRef, c.cancelledShares, err);
         }
         else if (t == 'D')
         {
             DeleteOrder d = decodeDelete(msg);
-            applyDelete(orders, d.orderRef, err);
+            applyDelete(orders, books, d.orderRef, err);
         }
         else if (t == 'U')
         {
             ReplaceOrder r = decodeReplace(msg);
-            applyReplace(orders, r.oldOrderRef, r.newOrderRef, r.shares, r.price, err);
+            applyReplace(orders, books, r.oldOrderRef, r.newOrderRef, r.shares, r.price, err);
         }
         else if (t == 'R')
         {
             StockDir s = decodeStockDir(msg);
             stockName[s.locate] = s.stock;
+            authenticity[s.locate] = s.authenticity;
         }
-
-        if ((long long)orders.size() > peakLive) peakLive = orders.size();
+        else if (t == 'H')
+        {
+            tradingState[locate] = msg[19];                 // latest state wins
+            stateReason[locate] = std::string(msg.data() + 21, 4);
+        }
     }
 
     std::cout << "Messages: " << messages << "\n";
     std::cout << "Live orders at the end: " << orders.size() << "\n";
-    std::cout << "Most live orders at once: " << peakLive << "\n";
     std::cout << "Errors: unknown id " << err.unknownId
               << ", too many shares " << err.tooMany
-              << ", duplicate id " << err.duplicateId << "\n";
+              << ", duplicate id " << err.duplicateId
+              << ", level missing " << err.levelMissing << "\n";
 
-    if (orders.size() <= 10)
+    // Check 1: every share in the order map is on exactly one level, and nothing else is.
+    long long orderShares = 0;
+    for (OrderMap::iterator it = orders.begin(); it != orders.end(); ++it)
+        orderShares += it->second.shares;
+    long long levelShares = 0;
+    long long levelCount = 0;
+    int stocksWithOrders = 0;
+    int crossedStocks = 0;
+    int crossedTrading = 0;    // crossed while trading normally: should never happen -> a bug
+    int crossedNotTrading = 0; // crossed while halted/paused/quote-only: can be real
+    for (int loc = 0; loc < 65536; loc++)
     {
-        for (OrderMap::iterator it = orders.begin();
-             it != orders.end(); ++it)
+        StockBook& b = books[loc];
+        for (Levels::iterator it = b.bids.begin(); it != b.bids.end(); ++it)
+            levelShares += it->second;
+        for (Levels::iterator it = b.asks.begin(); it != b.asks.end(); ++it)
+            levelShares += it->second;
+        levelCount += b.bids.size() + b.asks.size();
+        if (!b.bids.empty() || !b.asks.empty())
+            stocksWithOrders++;
+        // Check 2: a stock's book is crossed if best bid >= best ask.
+        if (!b.bids.empty() && !b.asks.empty() && b.bids.rbegin()->first >= b.asks.begin()->first)
         {
-            std::cout << "  #" << it->first << " " << stockName[it->second.locate] << " "
-                      << it->second.side << " " << it->second.shares << " @ "
-                      << it->second.price / 10000.0 << "\n";
+            crossedStocks++;
+            if (tradingState[loc] == 'T')
+                crossedTrading++;
+            else
+                crossedNotTrading++;
+            std::cout << "CROSSED: " << stockName[loc] << " (locate " << loc
+                      << ", authenticity " << authenticity[loc] << ")  best bid "
+                      << b.bids.rbegin()->first / 10000.0 << "  best ask "
+                      << b.asks.begin()->first / 10000.0 << "  state " << tradingState[loc]
+                      << " reason '" << stateReason[loc] << "'\n";;
         }
+    }
+    std::cout << "Shares in order map: " << orderShares << ", shares on levels: " << levelShares
+              << (orderShares == levelShares ? "  (match)" : "  MISMATCH!") << "\n";
+    std::cout << "Stocks with orders: " << stocksWithOrders << ", price levels: " << levelCount
+              << ", crossed books: " << crossedStocks << "\n";
+    std::cout << "Crossed while trading: " << crossedTrading << " (should be 0)"
+              << ", crossed while not trading: " << crossedNotTrading << "\n";
+
+    // Show the top 5 levels on each side for the target stock.
+    int targetLocate = -1;
+    for (int loc = 0; loc < 65536; loc++)
+        if (stockName[loc] == target) targetLocate = loc;
+    if (targetLocate >= 0)
+    {
+        StockBook& b = books[targetLocate];
+        std::cout << "\n" << target << " at the end (" << b.bids.size() << " bid levels, "
+                  << b.asks.size() << " ask levels)\n";
+        std::vector<Levels::iterator> topAsks;
+        int n = 0;
+        for (Levels::iterator it = b.asks.begin(); it != b.asks.end() && n < 5; ++it, ++n)
+            topAsks.push_back(it);
+        for (int i = (int)topAsks.size() - 1; i >= 0; i--)
+            std::cout << "  ASK " << topAsks[i]->first / 10000.0 << " : " << topAsks[i]->second << "\n";
+        std::cout << "  ----------------\n";
+        n = 0;
+        for (Levels::reverse_iterator it = b.bids.rbegin(); it != b.bids.rend() && n < 5; ++it, ++n)
+            std::cout << "  BID " << it->first / 10000.0 << " : " << it->second << "\n";
+        if (!b.bids.empty() && !b.asks.empty())
+            std::cout << "  spread: " << (b.asks.begin()->first - b.bids.rbegin()->first) / 10000.0 << "\n";
     }
     return 0;
 }
