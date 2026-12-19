@@ -144,6 +144,43 @@ void applyReplace(OrderMap& orders, std::vector<StockBook>& books,
     applyAdd(orders, books, newId, locate, side, price, shares, err);
 }
 
+// Nanoseconds since midnight -> "HH:MM:SS" (New York time).
+std::string timeStr(unsigned long long ns)
+{
+    unsigned long long s = ns / 1000000000ULL;
+    int h = (int)(s / 3600), m = (int)(s / 60 % 60), sec = (int)(s % 60);
+    std::string out = "";
+    if (h < 10) out += "0";
+    out += std::to_string(h) + ":";
+    if (m < 10) out += "0";
+    out += std::to_string(m) + ":";
+    if (sec < 10) out += "0";
+    out += std::to_string(sec);
+    return out;
+}
+
+// Check 2 as a function: best bid >= best ask means the book is crossed (or locked).
+bool isCrossed(const StockBook& b)
+{
+    if(!b.bids.empty() && !b.asks.empty() && b.bids.rbegin()->first >= b.asks.begin()->first) 
+        return true;
+    return false;
+}
+
+// One line: best bid x shares | best ask x shares | spread | how many levels each side.
+void printTop(const StockBook& b, const std::string& name, const std::string& when)
+{
+    std::cout << "  " << when << "  " << name << "  bid ";
+    if (b.bids.empty()) std::cout << "none";
+    else std::cout << b.bids.rbegin()->first / 10000.0 << " x " << b.bids.rbegin()->second;
+    std::cout << "  |  ask ";
+    if (b.asks.empty()) std::cout << "none";
+    else std::cout << b.asks.begin()->first / 10000.0 << " x " << b.asks.begin()->second;
+    if (!b.bids.empty() && !b.asks.empty())
+        std::cout << "  |  spread " << (b.asks.begin()->first - b.bids.rbegin()->first) / 10000.0;
+    std::cout << "  |  levels " << b.bids.size() << " bid / " << b.asks.size() << " ask\n";
+}
+
 int main(int argc, char* argv[])
 {
     if (argc < 2) {
@@ -166,7 +203,19 @@ int main(int argc, char* argv[])
     std::vector<char> msg(65536);
     std::vector<char> authenticity(65536, ' ');
     std::vector<char> tradingState(65536, ' ');
-    std::vector<std::string> stateReason(65536, "");    
+    std::vector<std::string> stateReason(65536, "");
+
+    // Checks while running.
+    int targetLocate = -1;                 // learned from the R message for the target stock
+    long long crossedEvents = 0;           // order message left a TRADING book crossed -> bug
+    long long crossedAtResume = 0;         // stock turned T while its book was crossed
+    long long stateChanges = 0;            // H messages that changed a stock's state
+    std::vector<unsigned long long> snapTimes;   // when to print the target's book
+    for (int h = 4; h <= 9; h++)
+        snapTimes.push_back((unsigned long long)h * 3600 * 1000000000ULL);
+    int nextSnap = 0;
+
+    std::cout << "Snapshots of " << target << ":\n";
 
     while (true)
     {
@@ -182,6 +231,13 @@ int main(int argc, char* argv[])
 
         int locate = readBE(msg, 1, 2);
         char t = msg[0];
+        unsigned long long ts = readBE(msg, 5, 6);
+        while(nextSnap < (int)snapTimes.size() && ts >= snapTimes[nextSnap])
+        {
+            if(targetLocate >= 0)
+                printTop(books[targetLocate], target, timeStr(snapTimes[nextSnap]));
+            ++nextSnap;
+        }
         if (t == 'A')
         {
             AddOrder a = decodeAdd(msg);
@@ -222,12 +278,42 @@ int main(int argc, char* argv[])
             StockDir s = decodeStockDir(msg);
             stockName[s.locate] = s.stock;
             authenticity[s.locate] = s.authenticity;
+            if (s.stock == target)
+                targetLocate = s.locate;
         }
         else if (t == 'H')
         {
-            tradingState[locate] = msg[19];                 // latest state wins
-            stateReason[locate] = std::string(msg.data() + 21, 4);
+            char oldState = tradingState[locate];
+            char newState = msg[19];
+            std::string reason = std::string(msg.data() + 21, 4);
+            if((oldState != ' ') && (oldState != newState))
+            {
+                stateChanges++;
+                std::cout << "  STATE " << timeStr(ts) << "  " << stockName[locate] << "  " << oldState << " -> "
+                          << newState << "  reason '" << reason << "'\n";
+            }
+            tradingState[locate] = newState;
+            stateReason[locate] = reason;
+            if(newState == 'T' && isCrossed(books[locate]))
+            {
+                crossedAtResume++;
+                std::cout << "  CROSSED AT RESUME " << timeStr(ts) << "  " << stockName[locate] << "\n";
+            }
         }
+        if(t == 'A' || t == 'F' || t == 'E' || t == 'C' || t == 'X' || t == 'D' || t == 'U')
+        {
+            if(tradingState[locate] == 'T' && isCrossed(books[locate]))
+            {
+                crossedEvents++;
+                if(crossedEvents <= 10)
+                {
+                    std::cout << "  CROSSED WHILE TRADING " << timeStr(ts) << "  " << stockName[locate]
+                              << "  after '" << t << "'  bid " << books[locate].bids.rbegin()->first / 10000.0
+                              << "  ask " << books[locate].asks.begin()->first / 10000.0 << "\n";
+                }
+            }
+        }
+
     }
 
     std::cout << "Messages: " << messages << "\n";
@@ -258,7 +344,7 @@ int main(int argc, char* argv[])
         if (!b.bids.empty() || !b.asks.empty())
             stocksWithOrders++;
         // Check 2: a stock's book is crossed if best bid >= best ask.
-        if (!b.bids.empty() && !b.asks.empty() && b.bids.rbegin()->first >= b.asks.begin()->first)
+        if (isCrossed(b))
         {
             crossedStocks++;
             if (tradingState[loc] == 'T')
@@ -269,7 +355,7 @@ int main(int argc, char* argv[])
                       << ", authenticity " << authenticity[loc] << ")  best bid "
                       << b.bids.rbegin()->first / 10000.0 << "  best ask "
                       << b.asks.begin()->first / 10000.0 << "  state " << tradingState[loc]
-                      << " reason '" << stateReason[loc] << "'\n";;
+                      << " reason '" << stateReason[loc] << "'\n";
         }
     }
     std::cout << "Shares in order map: " << orderShares << ", shares on levels: " << levelShares
@@ -278,11 +364,11 @@ int main(int argc, char* argv[])
               << ", crossed books: " << crossedStocks << "\n";
     std::cout << "Crossed while trading: " << crossedTrading << " (should be 0)"
               << ", crossed while not trading: " << crossedNotTrading << "\n";
+    std::cout << "While running: crossed while trading " << crossedEvents << " (should be 0)"
+              << ", crossed at resume " << crossedAtResume
+              << ", state changes " << stateChanges << "\n";
 
     // Show the top 5 levels on each side for the target stock.
-    int targetLocate = -1;
-    for (int loc = 0; loc < 65536; loc++)
-        if (stockName[loc] == target) targetLocate = loc;
     if (targetLocate >= 0)
     {
         StockBook& b = books[targetLocate];
