@@ -181,17 +181,38 @@ void printTop(const StockBook& b, const std::string& name, const std::string& wh
     std::cout << "  |  levels " << b.bids.size() << " bid / " << b.asks.size() << " ask\n";
 }
 
+int countLevels(const std::vector<StockBook>& books)
+{
+    int totalLevels = 0;
+    for(int i = 0; i < 65536; ++i)
+    {
+        totalLevels += books[i].bids.size() + books[i].asks.size();
+    }
+    return totalLevels;
+}
+
 int main(int argc, char* argv[])
 {
+    std::ios::sync_with_stdio(false);              // step 1: let cin use its own big buffer
+
     if (argc < 2) {
-        std::cout << "usage: ./book <file> [stock]\n";
+        std::cout << "usage: ./book <file or -> [stock]\n";
         return 1;
     }
-    std::ifstream in(argv[1], std::ios::binary);
-    if (!in) {
-        std::cout << "cannot open file\n";
-        return 1;
+
+    bool useStdin = (std::string(argv[1]) == "-"); // step 2: compare the LETTERS, not addresses
+
+    std::ifstream file;                            // step 3: empty box, not connected yet
+    if (!useStdin) {                               // step 4: only open it for a real file
+        file.open(argv[1], std::ios::binary);
+        if (!file) {
+            std::cout << "cannot open file\n";
+            return 1;
+        }
     }
+
+    std::istream& in = useStdin ? std::cin : file;// step 5: the label, stuck on the chosen box
+
     std::string target = "ARGX";
     if (argc >= 3) target = argv[2];
 
@@ -204,17 +225,19 @@ int main(int argc, char* argv[])
     std::vector<char> authenticity(65536, ' ');
     std::vector<char> tradingState(65536, ' ');
     std::vector<std::string> stateReason(65536, "");
+    std::vector<char> clearing(65536, 0);
 
     // Checks while running.
     int targetLocate = -1;                 // learned from the R message for the target stock
     long long crossedEvents = 0;           // order message left a TRADING book crossed -> bug
     long long crossedAtResume = 0;         // stock turned T while its book was crossed
+    long long clearingEvents = 0;
     long long stateChanges = 0;            // H messages that changed a stock's state
     std::vector<unsigned long long> snapTimes;   // when to print the target's book
-    for (int h = 4; h <= 9; h++)
-        snapTimes.push_back((unsigned long long)h * 3600 * 1000000000ULL);
+    for (int h = 8; h <= 40; h++)
+        snapTimes.push_back((unsigned long long)h * 1800 * 1000000000ULL);
     int nextSnap = 0;
-
+    int execs = 0;
     std::cout << "Snapshots of " << target << ":\n";
 
     while (true)
@@ -227,7 +250,6 @@ int main(int argc, char* argv[])
         if (length == 0) break;
         in.read(msg.data(), length);
         if (in.gcount() < length) break;
-        messages++;
 
         int locate = readBE(msg, 1, 2);
         char t = msg[0];
@@ -236,8 +258,13 @@ int main(int argc, char* argv[])
         {
             if(targetLocate >= 0)
                 printTop(books[targetLocate], target, timeStr(snapTimes[nextSnap]));
+            std::cout << "Time: " << timeStr(snapTimes[nextSnap]) << " messages: " << messages << " no.of Orders: "
+                      << orders.size() << " TotalLevels:" << countLevels(books) << " Executions since the last line: " 
+                      << execs <<"\n";
+            execs = 0;
             ++nextSnap;
         }
+        messages++;
         if (t == 'A')
         {
             AddOrder a = decodeAdd(msg);
@@ -250,11 +277,13 @@ int main(int argc, char* argv[])
         }
         else if (t == 'E')
         {
+            execs++;
             ExecuteOrder e = decodeExecute(msg);
             applyReduce(orders, books, e.orderRef, e.executedShares, err);
         }
         else if (t == 'C')
         {
+            execs++;
             ExecuteWithPrice c = decodeExecuteWithPrice(msg);
             applyReduce(orders, books, c.e.orderRef, c.e.executedShares, err);
         }
@@ -298,19 +327,34 @@ int main(int argc, char* argv[])
             {
                 crossedAtResume++;
                 std::cout << "  CROSSED AT RESUME " << timeStr(ts) << "  " << stockName[locate] << "\n";
+                clearing[locate] = 1;
             }
+        }
+        else if (t == 'S')
+        {
+            std::cout << timeStr(ts) << " event letter " << msg[11] << "\n";
         }
         if(t == 'A' || t == 'F' || t == 'E' || t == 'C' || t == 'X' || t == 'D' || t == 'U')
         {
-            if(tradingState[locate] == 'T' && isCrossed(books[locate]))
+            if(tradingState[locate] == 'T')
             {
-                crossedEvents++;
-                if(crossedEvents <= 10)
-                {
-                    std::cout << "  CROSSED WHILE TRADING " << timeStr(ts) << "  " << stockName[locate]
-                              << "  after '" << t << "'  bid " << books[locate].bids.rbegin()->first / 10000.0
-                              << "  ask " << books[locate].asks.begin()->first / 10000.0 << "\n";
+                if(isCrossed(books[locate]))
+                {   
+                    if(clearing[locate]) 
+                        clearingEvents++;
+                    else
+                    {
+                        crossedEvents++;
+                        if(crossedEvents <= 10)
+                        {
+                            std::cout << "  CROSSED WHILE TRADING " << timeStr(ts) << "  " << stockName[locate]
+                                    << "  after '" << t << "'  bid " << books[locate].bids.rbegin()->first / 10000.0
+                                    << "  ask " << books[locate].asks.begin()->first / 10000.0 << "\n";
+                        }
+                    } 
                 }
+                else
+                    clearing[locate] = 0;
             }
         }
 
@@ -367,6 +411,7 @@ int main(int argc, char* argv[])
     std::cout << "While running: crossed while trading " << crossedEvents << " (should be 0)"
               << ", crossed at resume " << crossedAtResume
               << ", state changes " << stateChanges << "\n";
+    std::cout << "ClearingEvents: " << clearingEvents << "\n";
 
     // Show the top 5 levels on each side for the target stock.
     if (targetLocate >= 0)
