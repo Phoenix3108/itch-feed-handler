@@ -4,13 +4,31 @@ A market-data feed handler for **Nasdaq TotalView-ITCH 5.0**, written in C++17. 
 
 A feed handler does **not** match orders. The exchange has already done that. The handler only applies what the exchange broadcasts (Add, Execute, Cancel, Delete, Replace) to its own copy of the book, the same way you can follow a chess game from a broadcast of its moves. The companion project, [Order-Book](https://github.com/Phoenix3108/Order-Book), is the other side: the matching engine.
 
-> **Status: in progress.** Decoding, the per-stock book and the running correctness checks are done and tested on real data (pre-market slice). Still to come: the full trading day, `mmap` and throughput numbers, and UDP replay with gap detection. See [Roadmap](#roadmap).
+> **Status: in progress.** Decoding, the per-stock book, the running correctness checks and a **full trading day (268.7 M messages, 0 errors)** are done and tested on real data. Still to come: `mmap`, where the time goes, and UDP replay with gap detection. See [Roadmap](#roadmap).
 
 ---
 
-## Results so far (real Nasdaq data)
+## Results (real Nasdaq data, sample day 30 Dec 2019)
 
-All numbers are from the first 200 MB of Nasdaq's sample day **30 Dec 2019**: **6,313,572 messages**, 03:04:32 → 09:29:34 New York time (pre-market, ending just before the 09:30 open).
+### Full trading day
+
+Run: `zcat 12302019.NASDAQ_ITCH50.gz | ./book -`, 03:04 → 20:05 New York time.
+
+| What | Result |
+| --- | --- |
+| Messages | **268,744,780** |
+| Errors (unknown ID / too many shares / duplicate ID / level missing) | **0 / 0 / 0 / 0** |
+| Book crossed while the stock was trading, checked after every message | **0** |
+| Trading-state changes | 68 on 19 stocks; 22 reopened with a crossed book, cleared by the reopening (642 messages while clearing) |
+| Peak live orders / price levels | **1,833,312 / 763,907** (15:30) |
+| Book after End of Messages (20:05) | **empty**: 0 orders, 0 levels, both layers agree |
+| Wall time (zcat pipe, WSL2 laptop) | 154 s ≈ **1.74 M msgs/s** ≈ 573 ns/msg end to end |
+
+Ending with an empty book is the strongest single check: Nasdaq removes every order by the end of the day, so one misapplied Add, Execute, Cancel, Delete or Replace anywhere in 268.7 M messages would leave a stray order, stray shares on a level, or an error.
+
+### Pre-market slice
+
+The first 200 MB of the same day: **6,313,572 messages**, 03:04:32 → 09:29:34 (ending just before the 09:30 open). Used for development and reader timing.
 
 | What | Result |
 | --- | --- |
@@ -18,8 +36,8 @@ All numbers are from the first 200 MB of Nasdaq's sample day **30 Dec 2019**: **
 | Order references | every Execute/Cancel/Delete/Replace points at a live order (0 unknown); 2,686,674 IDs added = A + F + U exactly (no ID ever reused) |
 | Live orders at 09:29:34 | **387,289** (peak 387,299) across **8,885 stocks** and **231,851 price levels** |
 | Book consistency | shares in the order map = shares on the price levels = **148,865,510**; **0** errors of 4 kinds |
-| Crossed books (best bid ≥ best ask) while a stock was trading | **0**, checked after **every one** of the 6.3 M messages |
-| Crossed books at the end | 2 (MKD, PNRL), both **halted all morning**, so real, not a bug (see below) |
+| Crossed books while a stock was trading | **0**, checked after **every one** of the 6.3 M messages |
+| Crossed books at 09:29:34 | 2 (MKD, PNRL), both halted, so real, not a bug (see Findings) |
 | Reading speed (stream, reused buffer) | **34.5 ns/msg** (29 M msgs/s); load whole file + walk: **23.8 ns/msg** (42 M msgs/s) |
 
 ---
@@ -45,7 +63,7 @@ All numbers are from the first 200 MB of Nasdaq's sample day **30 Dec 2019**: **
 | `U` | Order Replace | 35 B | remove old order; add a new ID with new shares and price, keeping stock and side |
 | `R` | Stock Directory | 39 B | locate → stock name, authenticity (`P` real / `T` test) |
 | `S` | System Event | 12 B | start/end of messages, system hours, market hours |
-| `H` | Stock Trading Action | 25 B | trading state: `T` trading, `H` halted, `P` paused, `Q` quotes only |
+| `H` | Stock Trading Action | 25 B | trading state: `T` trading, `H` halted, `P` paused, `Q` quotes only; 4-letter reason |
 
 Execute, Cancel and Delete carry the **amount to subtract**, not what is left. Add and Replace carry a **fresh size**.
 
@@ -55,13 +73,13 @@ Execute, Cancel and Delete carry the **amount to subtract**, not what is left. A
 
 The book is kept in two layers that must always agree.
 
-**Layer 1: the order map.** `std::unordered_map<uint64, Order>` from order ID to `{locate, side, price, remaining shares}`. Only Add messages carry side and price; later messages refer back by ID, so a fast ID lookup is required. Up to ~390,000 live orders in the slice.
+**Layer 1: the order map.** `std::unordered_map<uint64, Order>` from order ID to `{locate, side, price, remaining shares}`. Only Add messages carry side and price; later messages refer back by ID, so a fast ID lookup is required. Up to ~1.83 million live orders during the full day.
 
 **Layer 2: price levels per stock.** For each stock, bids and asks are `std::map<price, total shares>`. The map is sorted, so the **best ask = `begin()`** and the **best bid = `rbegin()`**. Books are stored in a `std::vector` of 65,536 entries indexed directly by the 2-byte locate, so there's no hashing and no name comparison.
 
-**Why a `std::map` and not a flat array indexed by price** (which the order book project uses)? There, one book has prices in a small fixed range (about 0.8 MB per side). Here, ITCH prices are dollars × 10,000, so a single stock's range runs into the millions or billions. Even a 2-million-entry array is 16 MB per side, or about **285 GB for all stocks**, almost all of it empty. The real data has only ~26 price levels per stock on average, which the map stores directly.
+**Why a `std::map` and not a flat array indexed by price** (which the order book project uses)? There, one book has prices in a small fixed range (about 0.8 MB per side). Here, ITCH prices are dollars × 10,000, so a single stock's range runs into the millions or billions. Even a 2-million-entry array is 16 MB per side, or about **285 GB for all stocks**, almost all of it empty. The real data has only ~26 price levels per stock on average in the pre-market slice (~760,000 levels across all stocks at the busiest point of the day), which the map stores directly.
 
-**Reading.** One `std::vector<char>` buffer of 65,536 bytes is reused for every message. A new vector per message (allocate + zero-fill + free) measured ~28–31% slower.
+**Reading.** One `std::vector<char>` buffer of 65,536 bytes is reused for every message. A new vector per message (allocate + zero-fill + free) measured ~28–31% slower. The input is either a file or standard input (`-`), so the full day can be streamed straight out of `zcat` without decompressing ~8.5 GB to disk.
 
 ---
 
@@ -71,9 +89,10 @@ A rebuilt book can be wrong without any error being visible, so every run checks
 
 1. **Error counters** (should be 0): unknown ID, executing/cancelling more shares than an order has, an Add for an ID that already exists, and taking shares from a price level that doesn't have them.
 2. **The two layers agree.** Total shares in the order map = total shares on all price levels.
-3. **Never crossed while trading, checked after every message.** On a real exchange, a stock's best bid can never reach its best ask while it is trading, because the exchange would have matched them first. So a crossed book in the copy usually means a ghost level or a wrong price. One message can only change **its own** stock's book, so the check costs one look per message (6.3 M checks), not one per stock per message (≈56 billion). A book that crosses and then gets "repaired" by later messages would pass an end-of-run check but is caught here.
-4. **Context.** Halted stocks are allowed to cross (nothing matches while halted), so crossed books are counted as errors only in state `T`. Stocks that **resume** trading while crossed are reported separately. Every real change of trading state is printed.
-5. **Hand-built test streams** (`tools/`) with known answers:
+3. **Never crossed while trading, checked after every message.** On a real exchange, a stock's best bid can never reach its best ask while it is trading, because the exchange would have matched them first. So a crossed book in the copy usually means a ghost level or a wrong price. One message can only change **its own** stock's book, so the check costs one look per message, not one per stock per message (≈56 billion on the slice alone). A book that crosses and then gets "repaired" by later messages would pass an end-of-run check but is caught here.
+4. **Context.** Halted stocks are allowed to cross (nothing matches while halted), so crossed books are counted as errors only in state `T`. A stock that **resumes** trading while crossed is reported, and its next messages are counted separately as "clearing" until the book uncrosses (Nasdaq's reopening auction removes the cross). Every real change of trading state is printed.
+5. **The day must end empty.** After End of Messages, the full-day run must have 0 live orders and 0 price levels.
+6. **Hand-built test streams** (`tools/`) with known answers:
    - `make_trace.py`: an 8-step order story (add, partial execute, cancel, delete, replace) with the final book worked out by hand.
    - `make_trace_live.py`: a timed morning for one stock that crosses while trading, gets halted, crosses while halted and resumes while still crossed.
 
@@ -83,8 +102,33 @@ A rebuilt book can be wrong without any error being visible, so every run checks
 
 ## Findings from the data
 
+### Through the full day
+
+A snapshot shows the book just before the first message at or after that time. "Messages" and "executions" count the 30 minutes before it.
+
+| Time | Messages | Live orders | Levels | Executions |
+| --- | ---: | ---: | ---: | ---: |
+| 09:00 | 533,942 | 78,554 | 56,911 | 5,996 |
+| 09:30 | 2,491,517 | 414,434 | 255,863 | 11,789 |
+| 10:00 | 32,817,244 | 1,663,112 | 714,068 | 642,032 |
+| 10:30 | 30,928,395 | 1,722,657 | 732,921 | 541,956 |
+| 13:00 | 14,043,873 | 1,789,421 | 756,278 | 315,742 |
+| 15:30 | 15,766,419 | 1,833,312 | 763,907 | 425,583 |
+| 16:00 | 30,202,020 | 1,758,807 | 724,322 | 1,014,185 |
+| 16:30 | 2,201,038 | 150,680 | 94,747 | 7,474 |
+| 18:30 | 157,762 | 55,104 | 42,334 | 431 |
+| 20:00 | 38,677 | 51,200 | 39,358 | 521 |
+
+- **96.5% of messages arrive in regular hours** (09:30–16:00: 259.2 M). Pre-market is 6.7 M (2.5%), after-hours 2.8 M.
+- **The open and the close are the rush.** The first and last half hours carry 32.8 M and 30.2 M messages, more than twice a midday half hour (14.0 M). The busiest half hour averages ~18,200 msgs/s; the handler runs ~95× faster than that (bursts within one second are much higher, still to be measured).
+- **The closing cross:** 1.01 M executions in the last half hour.
+- **Day orders expire at the close.** Live orders climb from 78 K at 09:00 to ~1.7–1.8 M and stay there all day; 91% are gone by 16:30, the rest leave in steps until the book is empty at 20:05.
+- **Halts:** most state changes are Limit Up-Limit Down volatility pauses (`LUDP`, usually 5 minutes). WKEY paused 5 times and MKD 6 times. Every crossed-at-resume follows a pause or an IPO release, so the cross is real and is removed by Nasdaq's reopening auction, not a bug in this handler.
+
+### Pre-market
+
 - **The book fills up in the last half hour.** ARGX had no orders at 04:00 (orders start with system hours at exactly 04:00:00) and only ~2–11 price levels per side all morning. By 09:29:34 it had 22 bid and 19 ask levels. Its spread was 0.35 / 0.38 / 0.26 / 0.34 / 0.35 at 5:00–9:00 and **0.24** at 09:29:34 (best bid 162.46 × 422, best ask 162.70 × 108).
-- **Crossed books were real halts.** At the end, MKD (bid 12.00 / ask 5.38) and PNRL (bid 1.44 / ask 1.30) were crossed. Both are real securities (`P`), in state `H` (halted) from their very first state message, with no change all morning. Halted stocks accept and show orders but don't match them, so the crossed book is correct.
+- **Crossed books were real halts.** At 09:29:34, MKD (bid 12.00 / ask 5.38) and PNRL (bid 1.44 / ask 1.30) were crossed. Both are real securities (`P`), in state `H` (halted) from their very first state message. Halted stocks accept and show orders but don't match them, so the crossed book is correct. The full day explains MKD: it was a **halted IPO**, released for quotation at 10:35 (`IPOQ`) and trading from 10:45. PNRL stayed halted all day.
 - **Trading states barely change pre-market.** Of 8,901 `H` messages, 8,898 are start-of-day states. The only real changes: two Nasdaq test symbols (ZWZZT, ZJZZT) halted with reason `IPO1`, and DPW halted at 07:01:38.
 - **Busiest stocks pre-market** (order messages): UN 183,036 · RIO 150,103 · QQQ 123,626 · TQQQ 111,096 · DEO 100,558 · BUD 99,388 · SAP 98,739 · NVS 98,508 · PHG 89,486 · AZN 86,061. Mostly European companies' US listings, plausibly because US pre-market overlaps European trading hours (not proven).
 - **Message mix:** A 2,087,204 · D 1,994,883 · I 846,070 · X 510,050 · F 310,353 · U 289,117 · L 215,087 · E 27,880 · R 8,906 · H 8,901 · Y 8,897 · P 6,217 · K 3 · S 2 · C 1 · V 1. Roughly 1 order in 100 trades.
@@ -93,7 +137,7 @@ A rebuilt book can be wrong without any error being visible, so every run checks
 
 ## Performance (so far)
 
-Reading only, no book work: real 200 MB slice, median of 5 alternating runs after a warm-up pass, checksum verified, nothing printed inside the timed part.
+**Reading only, no book work:** real 200 MB slice, median of 5 alternating runs after a warm-up pass, checksum verified, nothing printed inside the timed part.
 
 | Reader | ns / message | messages / s |
 | --- | --- | --- |
@@ -101,7 +145,9 @@ Reading only, no book work: real 200 MB slice, median of 5 alternating runs afte
 | `std::ifstream`, one reused buffer | 34.5 | 29.0 M |
 | Load whole file (16.6) + walk in memory (7.2) | 23.8 | 42 M |
 
-The stream loop pays for two `read` calls per message (state checks, a copy out of the stream's internal buffer, position updates). Walking memory is plain array reads front to back, which the hardware prefetcher handles well. Most of the load-and-walk cost is the load itself: zero-filling and copying 200 MB, and the OS handing out fresh memory pages. Book-building throughput and `mmap` are next.
+The stream loop pays for two `read` calls per message (state checks, a copy out of the stream's internal buffer, position updates). Walking memory is plain array reads front to back, which the hardware prefetcher handles well. Most of the load-and-walk cost is the load itself: zero-filling and copying 200 MB, and the OS handing out fresh memory pages.
+
+**End to end, full day, with the book:** `zcat` piped into `./book -`: real 2 m 34 s (user 3 m 23 s, sys 15 s) for 268.7 M messages ≈ **573 ns/msg**. That is ~17× the reader alone, so most of the time goes somewhere else (decompression, or the book's map lookups); splitting that up, plus an `mmap` reader, is next.
 
 **Machine:** laptop, 14 cores / 28 threads, L2 2 MiB per core, L3 33 MiB. WSL2 Ubuntu 24.04, g++ 13.3, `-O2`. WSL on a laptop is not a quiet benchmarking machine, so treat absolute numbers as approximate. Comparisons were always run back-to-back and alternating.
 
@@ -125,6 +171,9 @@ zcat 12302019.NASDAQ_ITCH50.gz | head -c 200M > slice200M.bin
 ./book slice200M.bin
 ./book slice200M.bin AZN
 
+# full day, streamed (no 8.5 GB file on disk); "-" = read standard input
+time (zcat 12302019.NASDAQ_ITCH50.gz | ./book -) > fullday.txt
+
 # hand-built test streams
 python3 tools/make_trace.py trace.bin            && ./book trace.bin TEST
 python3 tools/make_trace_live.py trace_live.bin  && ./book trace_live.bin TEST
@@ -132,7 +181,7 @@ python3 tools/make_trace_live.py trace_live.bin  && ./book trace_live.bin TEST
 
 | Program | What it does |
 | --- | --- |
-| `src/book.cpp` | rebuilds the per-stock book, runs all checks, prints snapshots of one stock through the morning and its top 5 levels at the end |
+| `src/book.cpp` | rebuilds the per-stock book from a file or stdin, runs all checks, prints a snapshot every 30 minutes (04:00–20:00: one stock's top of book, messages, live orders, levels, executions), trading-state changes, and the stock's top 5 levels at the end |
 | `src/itch.h` | message structs and decoders (`readBE`, A/F/E/C/X/D/U/R) |
 | `src/count_types.cpp` | counts messages per type |
 | `src/decode.cpp` | exploration tool: decodes messages, checks order references, per-stock counts, top 10 |
@@ -149,7 +198,7 @@ python3 tools/make_trace_live.py trace_live.bin  && ./book trace_live.bin TEST
 - [x] Order map (layer 1): 387,289 live orders, 0 errors
 - [x] Price levels per stock (layer 2): layers agree, best bid/ask, spread
 - [x] Correctness checks while running: crossed-while-trading after every message, trading-state changes, snapshots through the morning
-- [ ] Full trading day (≈3.5 GB compressed, streamed through `zcat`): book at the close, live orders and levels through the day
+- [x] Full trading day (≈3.5 GB compressed, streamed through `zcat`): 268.7 M messages, 0 errors, empty book at the end, live orders and levels through the day
 - [ ] `mmap` reader and end-to-end throughput (messages/s with the book), where the time goes
 - [ ] Faster price-level structure, only if the measurements say so
 - [ ] UDP replay: a fake exchange sends MoldUDP64 packets on localhost; sequence numbers, gap detection; the book must match the file-based run
