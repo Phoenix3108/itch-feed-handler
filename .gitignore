@@ -7,3 +7,6 @@ bench_reader
 book
 fullday*.txtfullday*.txt
 fullday*.txt
+fullday*.txt
+file_out.txt
+pipe_out.txt
