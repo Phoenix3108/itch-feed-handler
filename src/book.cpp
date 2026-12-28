@@ -7,6 +7,10 @@
 #include <string>
 #include <map>
 #include <unordered_map>
+#include <sys/mman.h>   // mmap, munmap
+#include <sys/stat.h>   // fstat, struct stat
+#include <fcntl.h>      // open, O_RDONLY
+#include <unistd.h>     // close
 #include "itch.h"
 
 // One live (resting) order, as remembered from its Add.
@@ -201,13 +205,42 @@ int main(int argc, char* argv[])
     }
 
     bool useStdin = (std::string(argv[1]) == "-"); // step 2: compare the LETTERS, not addresses
+    
+    const char* data = nullptr;
+    long long pos = 0, size = 0;
+    int fd = -1;
+    void* p = nullptr;
 
     std::ifstream file;                            // step 3: empty box, not connected yet
     if (!useStdin) {                               // step 4: only open it for a real file
-        file.open(argv[1], std::ios::binary);
-        if (!file) {
+        // file.open(argv[1], std::ios::binary);
+        // if (!file) {
+        //     std::cout << "cannot open file\n";
+        //     return 1;
+        // }
+        fd = open(argv[1], O_RDONLY);
+        if (fd == -1)
+        {
             std::cout << "cannot open file\n";
             return 1;
+        }
+        struct stat st;
+        int temp = fstat(fd, &st);              // returns 0 on success, -1 on failure
+        if (temp == -1)
+        {
+            std::cout << "Failed to copy into the struct\n";
+            return 1;
+        }
+        size = st.st_size; // size in bytes: 8,251,407,909 for full.bin
+        p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0); //mmap make the file appear in memory
+        if (p == MAP_FAILED)
+        { 
+            std::cout << "Mapping failed\n";
+            return 1; 
+        }
+        else
+        {
+            data = static_cast<const char*>(p);
         }
     }
 
@@ -242,18 +275,33 @@ int main(int argc, char* argv[])
 
     while (true)
     {
-        char lenBuf[2];
-        in.read(lenBuf, 2);
-        if (in.gcount() < 2) break;
-        int length = static_cast<unsigned char>(lenBuf[0]) * 256
-                   + static_cast<unsigned char>(lenBuf[1]);
-        if (length == 0) break;
-        in.read(msg.data(), length);
-        if (in.gcount() < length) break;
+        const char* m = nullptr;
+        if (!useStdin)
+        {
+            if (size - pos < 2) break;
+            int length = static_cast<unsigned char>(data[pos]) * 256
+                   + static_cast<unsigned char>(data[pos+1]);
+            if (length == 0) break;
+            if (size - pos < length + 2) break;
+            m = data + pos + 2;
+            pos += 2 + length;
+        }
+        else
+        {
+            char lenBuf[2];
+            in.read(lenBuf, 2);
+            if (in.gcount() < 2) break;
+            int length = static_cast<unsigned char>(lenBuf[0]) * 256
+                    + static_cast<unsigned char>(lenBuf[1]);
+            if (length == 0) break;
+            in.read(msg.data(), length);
+            if (in.gcount() < length) break;
+            m = msg.data();
+        }
 
-        int locate = readBE(msg, 1, 2);
-        char t = msg[0];
-        unsigned long long ts = readBE(msg, 5, 6);
+        int locate = readBE(m, 1, 2);
+        char t = m[0];
+        unsigned long long ts = readBE(m, 5, 6);
         while(nextSnap < (int)snapTimes.size() && ts >= snapTimes[nextSnap])
         {
             if(targetLocate >= 0)
@@ -267,44 +315,44 @@ int main(int argc, char* argv[])
         messages++;
         if (t == 'A')
         {
-            AddOrder a = decodeAdd(msg);
+            AddOrder a = decodeAdd(m);
             applyAdd(orders, books, a.orderRef, locate, a.side, a.price, a.shares, err);
         }
         else if (t == 'F')
         {
-            AddOrderMPID f = decodeAddMPID(msg);
+            AddOrderMPID f = decodeAddMPID(m);
             applyAdd(orders, books, f.a.orderRef, locate, f.a.side, f.a.price, f.a.shares, err);
         }
         else if (t == 'E')
         {
             execs++;
-            ExecuteOrder e = decodeExecute(msg);
+            ExecuteOrder e = decodeExecute(m);
             applyReduce(orders, books, e.orderRef, e.executedShares, err);
         }
         else if (t == 'C')
         {
             execs++;
-            ExecuteWithPrice c = decodeExecuteWithPrice(msg);
+            ExecuteWithPrice c = decodeExecuteWithPrice(m);
             applyReduce(orders, books, c.e.orderRef, c.e.executedShares, err);
         }
         else if (t == 'X')
         {
-            CancelOrder c = decodeCancel(msg);
+            CancelOrder c = decodeCancel(m);
             applyReduce(orders, books, c.orderRef, c.cancelledShares, err);
         }
         else if (t == 'D')
         {
-            DeleteOrder d = decodeDelete(msg);
+            DeleteOrder d = decodeDelete(m);
             applyDelete(orders, books, d.orderRef, err);
         }
         else if (t == 'U')
         {
-            ReplaceOrder r = decodeReplace(msg);
+            ReplaceOrder r = decodeReplace(m);
             applyReplace(orders, books, r.oldOrderRef, r.newOrderRef, r.shares, r.price, err);
         }
         else if (t == 'R')
         {
-            StockDir s = decodeStockDir(msg);
+            StockDir s = decodeStockDir(m);
             stockName[s.locate] = s.stock;
             authenticity[s.locate] = s.authenticity;
             if (s.stock == target)
@@ -313,8 +361,8 @@ int main(int argc, char* argv[])
         else if (t == 'H')
         {
             char oldState = tradingState[locate];
-            char newState = msg[19];
-            std::string reason = std::string(msg.data() + 21, 4);
+            char newState = m[19];
+            std::string reason = std::string(m + 21, 4);
             if((oldState != ' ') && (oldState != newState))
             {
                 stateChanges++;
@@ -332,7 +380,7 @@ int main(int argc, char* argv[])
         }
         else if (t == 'S')
         {
-            std::cout << timeStr(ts) << " event letter " << msg[11] << "\n";
+            std::cout << timeStr(ts) << " event letter " << m[11] << "\n";
         }
         if(t == 'A' || t == 'F' || t == 'E' || t == 'C' || t == 'X' || t == 'D' || t == 'U')
         {
@@ -431,6 +479,11 @@ int main(int argc, char* argv[])
             std::cout << "  BID " << it->first / 10000.0 << " : " << it->second << "\n";
         if (!b.bids.empty() && !b.asks.empty())
             std::cout << "  spread: " << (b.asks.begin()->first - b.bids.rbegin()->first) / 10000.0 << "\n";
+    }
+    if (!useStdin)
+    {
+        munmap(p, size);
+        close(fd);
     }
     return 0;
 }

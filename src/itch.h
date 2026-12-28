@@ -5,7 +5,7 @@
 #include <string>
 
 // Reads `size` bytes starting at msg[offset] as one big-endian number.
-inline unsigned long long readBE(const std::vector<char>& msg, int offset, int size)
+inline unsigned long long readBE(const char* msg, int offset, int size)
 {
     unsigned long long value = 0;
     for (int i = 0; i < size; i++)
@@ -27,7 +27,7 @@ struct AddOrder {
     long long price;                // 4 bytes, 4 implied decimals: 1502500 = $150.2500
 };
 
-inline AddOrder decodeAdd(const std::vector<char>& msg)
+inline AddOrder decodeAdd(const char* msg)
 {
     AddOrder a;
     a.timestamp = readBE(msg, 5, 6);
@@ -53,7 +53,7 @@ struct AddOrderMPID {
     std::string MPID;
 };
 
-inline AddOrderMPID decodeAddMPID(const std::vector<char>& msg)
+inline AddOrderMPID decodeAddMPID(const char* msg)
 {
     AddOrderMPID f;
     f.a = decodeAdd(msg);
@@ -71,7 +71,7 @@ struct DeleteOrder {
     unsigned long long orderRef;
 };
 
-inline DeleteOrder decodeDelete(const std::vector<char>& msg)
+inline DeleteOrder decodeDelete(const char* msg)
 {
     DeleteOrder d;
     d.timestamp = readBE(msg, 5, 6);
@@ -87,7 +87,7 @@ struct ExecuteOrder {
     unsigned long long matchNumber;   // 8-byte number: the trade's ID
 };
 
-inline ExecuteOrder decodeExecute(const std::vector<char>& msg)
+inline ExecuteOrder decodeExecute(const char* msg)
 {
     ExecuteOrder e;
     e.timestamp = readBE(msg, 5, 6);
@@ -105,7 +105,7 @@ struct ExecuteWithPrice {
     long long executionPrice;         // 4 bytes, 4 implied decimals
 };
 
-inline ExecuteWithPrice decodeExecuteWithPrice(const std::vector<char>& msg)
+inline ExecuteWithPrice decodeExecuteWithPrice(const char* msg)
 {
     ExecuteWithPrice c;
     c.e = decodeExecute(msg);
@@ -121,7 +121,7 @@ struct CancelOrder {
     long long cancelledShares;
 };
 
-inline CancelOrder decodeCancel(const std::vector<char>& msg)
+inline CancelOrder decodeCancel(const char* msg)
 {
     CancelOrder c;
     c.timestamp = readBE(msg, 5, 6);
@@ -139,7 +139,7 @@ struct ReplaceOrder {
     long long price;
 };
 
-inline ReplaceOrder decodeReplace(const std::vector<char>& msg)
+inline ReplaceOrder decodeReplace(const char* msg)
 {
     ReplaceOrder r;
     r.timestamp = readBE(msg, 5, 6);
@@ -158,7 +158,7 @@ struct StockDir {
     char authenticity;                // 'P' = production (real), 'T' = test
 };
 
-inline StockDir decodeStockDir(const std::vector<char>& msg)
+inline StockDir decodeStockDir(const char* msg)
 {
     StockDir r;
     r.locate = readBE(msg, 1, 2);

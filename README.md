@@ -4,7 +4,7 @@ A market-data feed handler for **Nasdaq TotalView-ITCH 5.0**, written in C++17. 
 
 A feed handler does **not** match orders. The exchange has already done that. The handler only applies what the exchange broadcasts (Add, Execute, Cancel, Delete, Replace) to its own copy of the book, the same way you can follow a chess game from a broadcast of its moves. The companion project, [Order-Book](https://github.com/Phoenix3108/Order-Book), is the other side: the matching engine.
 
-> **Status: in progress.** Decoding, the per-stock book, the running correctness checks and a **full trading day (268.7 M messages, 0 errors)** are done and tested on real data. Still to come: `mmap`, where the time goes, and UDP replay with gap detection. See [Roadmap](#roadmap).
+> **Status: in progress.** Decoding, the per-stock book, the running correctness checks and a **full trading day (268.7 M messages, 0 errors)** are done and tested on real data. An `mmap` reader is done too (full day in ~2 min, ~2.2 M msgs/s). Still to come: where the time goes inside the book, and UDP replay with gap detection. See [Roadmap](#roadmap).
 
 ---
 
@@ -22,7 +22,8 @@ Run: `zcat 12302019.NASDAQ_ITCH50.gz | ./book -`, 03:04 → 20:05 New York time.
 | Trading-state changes | 68 on 19 stocks; 22 reopened with a crossed book, cleared by the reopening (642 messages while clearing) |
 | Peak live orders / price levels | **1,833,312 / 763,907** (15:30) |
 | Book after End of Messages (20:05) | **empty**: 0 orders, 0 levels, both layers agree |
-| Wall time (zcat pipe, WSL2 laptop) | 154 s ≈ **1.74 M msgs/s** ≈ 573 ns/msg end to end |
+| Wall time, decompressed file + `mmap` (WSL2 laptop, median of 3) | **124 s ≈ 2.17 M msgs/s ≈ 461 ns/msg** end to end |
+| Wall time, `zcat` pipe (no file on disk) | 154 s ≈ 1.74 M msgs/s |
 
 Ending with an empty book is the strongest single check: Nasdaq removes every order by the end of the day, so one misapplied Add, Execute, Cancel, Delete or Replace anywhere in 268.7 M messages would leave a stray order, stray shares on a level, or an error.
 
@@ -79,7 +80,7 @@ The book is kept in two layers that must always agree.
 
 **Why a `std::map` and not a flat array indexed by price** (which the order book project uses)? There, one book has prices in a small fixed range (about 0.8 MB per side). Here, ITCH prices are dollars × 10,000, so a single stock's range runs into the millions or billions. Even a 2-million-entry array is 16 MB per side, or about **285 GB for all stocks**, almost all of it empty. The real data has only ~26 price levels per stock on average in the pre-market slice (~760,000 levels across all stocks at the busiest point of the day), which the map stores directly.
 
-**Reading.** One `std::vector<char>` buffer of 65,536 bytes is reused for every message. A new vector per message (allocate + zero-fill + free) measured ~28–31% slower. The input is either a file or standard input (`-`), so the full day can be streamed straight out of `zcat` without decompressing ~8.5 GB to disk.
+**Reading.** A file is read with **`mmap`**: the OS maps the whole file into the program's memory and the loop walks it with a position (`pos += 2 + length`), so there are no `read()` calls and no copies; each message is decoded straight from the mapped bytes. Standard input (`-`) can't be mapped (a pipe has no size and can't be revisited), so it uses `std::cin` with one reused 65,536-byte buffer; this lets the full day be streamed straight out of `zcat` without an 8.25 GB file on disk. Both paths give byte-identical output. The decoders take a `const char*`, so they work on either.
 
 ---
 
@@ -147,7 +148,28 @@ A snapshot shows the book just before the first message at or after that time. "
 
 The stream loop pays for two `read` calls per message (state checks, a copy out of the stream's internal buffer, position updates). Walking memory is plain array reads front to back, which the hardware prefetcher handles well. Most of the load-and-walk cost is the load itself: zero-filling and copying 200 MB, and the OS handing out fresh memory pages.
 
-**End to end, full day, with the book:** `zcat` piped into `./book -`: real 2 m 34 s (user 3 m 23 s, sys 15 s) for 268.7 M messages ≈ **573 ns/msg**. That is ~17× the reader alone, so most of the time goes somewhere else (decompression, or the book's map lookups); splitting that up, plus an `mmap` reader, is next.
+**End to end, full day, with the book** (268,744,780 messages, 8,251,407,909 bytes). First, where the 2 m 34 s of the `zcat` pipe went:
+
+| Run | real | user | sys |
+| --- | --- | --- | --- |
+| `zcat` alone, writing the decompressed file | 1 m 08 s | 59.6 s | 8.1 s |
+| `book` alone, stream reader, decompressed file | 2 m 26 s | 2 m 23 s | 1.9 s |
+| `zcat \| book -` (both together, two cores) | 2 m 34 s | 3 m 23 s | 15 s |
+
+So the **book is the bottleneck**, not decompression: the pipe run is barely slower than `book` alone, and `zcat` spends half its time waiting for `book` to take more data. `book` is CPU-bound on one core (user ≈ real).
+
+**`mmap` vs stream reader**, same decompressed file, 3 alternating rounds:
+
+| Reader | runs (real) | median | ns / msg | msgs / s |
+| --- | --- | --- | --- | --- |
+| `std::ifstream` stream, reused buffer | 143.6 / 139.6 / 144.3 s | 143.6 s | 534 | 1.87 M |
+| `mmap` | 124.0 / 121.2 / 126.8 s | **124.0 s** | **461** | **2.17 M** |
+
+`mmap` is ~20 s (~14%) faster and the ranges don't overlap. The saving is ~73 ns per message, about twice what the reader-only benchmark on the 200 MB slice suggested (34.5 ns): on the 8.25 GB file every byte went through two copies (OS cache → stream buffer → message buffer) on data that is no longer in the CPU caches, so reading cost more than on the small, hot slice. A share estimated on a different workload is not the share on this one (Amdahl's law: speeding up a part only helps by that part's share of the total).
+
+`user` dropped ~24 s (no stream calls, no copies) while `sys` **rose** from 1.9 s to 4.3 s. With the stream, the OS copies ~8 KB per `read()` into the same few buffer pages, which are mapped once. With `mmap` nothing is copied, but every new 4 KB page of the file is mapped into the program on first touch, about 2 million **page faults** at ~1–2 µs each. Cheaper overall, not free.
+
+Even with `mmap`, reading is now a small part of the ~461 ns per message; the rest is the book itself (hash map with up to 1.8 M live orders, per-stock `std::map` levels, the crossed check). Measuring that split is next.
 
 **Machine:** laptop, 14 cores / 28 threads, L2 2 MiB per core, L3 33 MiB. WSL2 Ubuntu 24.04, g++ 13.3, `-O2`. WSL on a laptop is not a quiet benchmarking machine, so treat absolute numbers as approximate. Comparisons were always run back-to-back and alternating.
 
@@ -171,8 +193,12 @@ zcat 12302019.NASDAQ_ITCH50.gz | head -c 200M > slice200M.bin
 ./book slice200M.bin
 ./book slice200M.bin AZN
 
-# full day, streamed (no 8.5 GB file on disk); "-" = read standard input
+# full day, streamed (no 8.25 GB file on disk); "-" = read standard input
 time (zcat 12302019.NASDAQ_ITCH50.gz | ./book -) > fullday.txt
+
+# full day from a decompressed file (read with mmap; fastest)
+zcat 12302019.NASDAQ_ITCH50.gz > full.bin
+time ./book full.bin > fullday.txt
 
 # hand-built test streams
 python3 tools/make_trace.py trace.bin            && ./book trace.bin TEST
@@ -181,7 +207,7 @@ python3 tools/make_trace_live.py trace_live.bin  && ./book trace_live.bin TEST
 
 | Program | What it does |
 | --- | --- |
-| `src/book.cpp` | rebuilds the per-stock book from a file or stdin, runs all checks, prints a snapshot every 30 minutes (04:00–20:00: one stock's top of book, messages, live orders, levels, executions), trading-state changes, and the stock's top 5 levels at the end |
+| `src/book.cpp` | rebuilds the per-stock book from a file (`mmap`) or stdin (`-`), runs all checks, prints a snapshot every 30 minutes (04:00–20:00: one stock's top of book, messages, live orders, levels, executions), trading-state changes, and the stock's top 5 levels at the end |
 | `src/itch.h` | message structs and decoders (`readBE`, A/F/E/C/X/D/U/R) |
 | `src/count_types.cpp` | counts messages per type |
 | `src/decode.cpp` | exploration tool: decodes messages, checks order references, per-stock counts, top 10 |
@@ -199,7 +225,8 @@ python3 tools/make_trace_live.py trace_live.bin  && ./book trace_live.bin TEST
 - [x] Price levels per stock (layer 2): layers agree, best bid/ask, spread
 - [x] Correctness checks while running: crossed-while-trading after every message, trading-state changes, snapshots through the morning
 - [x] Full trading day (≈3.5 GB compressed, streamed through `zcat`): 268.7 M messages, 0 errors, empty book at the end, live orders and levels through the day
-- [ ] `mmap` reader and end-to-end throughput (messages/s with the book), where the time goes
+- [x] `mmap` reader: full day 124 s (~2.17 M msgs/s, 461 ns/msg) vs 144 s with the stream reader; book (not `zcat`) is the bottleneck
+- [ ] Where the time goes inside the book (order map vs price levels vs checks)
 - [ ] Faster price-level structure, only if the measurements say so
 - [ ] UDP replay: a fake exchange sends MoldUDP64 packets on localhost; sequence numbers, gap detection; the book must match the file-based run
 - [ ] Automated test script for the hand-built streams
