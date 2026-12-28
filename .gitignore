@@ -8,3 +8,5 @@ book
 fullday*.txt
 file_out.txt
 pipe_out.txt
+*.txt
+book_stream
