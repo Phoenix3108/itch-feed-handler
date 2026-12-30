@@ -42,6 +42,9 @@ struct Errors {
     long long levelMissing = 0;  // tried to take shares from a level that doesn't have them
 };
 
+// Measurement switch: false in "map" mode, so only the order map (layer 1) is updated.
+bool useLevels = true;
+
 // Picks the right side of a stock's book for an order's side.
 Levels& sideOf(StockBook& book, char side)
 {
@@ -53,6 +56,7 @@ Levels& sideOf(StockBook& book, char side)
 // Layer 2: put `shares` onto the level at `price`.
 void addToLevel(StockBook& book, char side, long long price, long long shares)
 {
+    if (!useLevels) return;
     Levels& levels = sideOf(book, side);
     levels[price] += shares;     // a new price starts at 0, then gets the shares
 }
@@ -60,6 +64,7 @@ void addToLevel(StockBook& book, char side, long long price, long long shares)
 // Layer 2: take `shares` off the level at `price`; remove the level if it reaches 0.
 void removeFromLevel(StockBook& book, char side, long long price, long long shares, Errors& err)
 {
+    if (!useLevels) return;
     Levels& level = sideOf(book, side);
     Levels::iterator it = level.find(price);
     if(it == level.end() || it->second < shares)
@@ -195,12 +200,45 @@ int countLevels(const std::vector<StockBook>& books)
     return totalLevels;
 }
 
+enum Mode
+{
+    READ, DECODE, MAP, BOOK, ALL     // in order: each mode does everything the one before does, plus one more stage
+};
 int main(int argc, char* argv[])
 {
     std::ios::sync_with_stdio(false);              // step 1: let cin use its own big buffer
 
     if (argc < 2) {
-        std::cout << "usage: ./book <file or -> [stock]\n";
+        std::cout << "usage: ./book <file or -> [stock] [read|decode|map|book|all]\n";
+        return 1;
+    }
+    Mode mode;
+    if (argc < 4)
+        mode = ALL;
+    else if ((std::string)argv[3] == "read")
+    {
+        mode = READ;
+    }
+    else if ((std::string)argv[3] == "decode")
+    {
+        mode = DECODE;
+    }
+    else if ((std::string)argv[3] == "map")
+    {
+        mode = MAP;
+        useLevels = false;
+    }
+    else if ((std::string)argv[3] == "book")
+    {
+        mode = BOOK;
+    }
+    else if ((std::string)argv[3] == "all")
+    {
+        mode = ALL;
+    }
+    else
+    {
+        std::cout << "Invalid mode\n";
         return 1;
     }
 
@@ -266,6 +304,7 @@ int main(int argc, char* argv[])
     long long crossedAtResume = 0;         // stock turned T while its book was crossed
     long long clearingEvents = 0;
     long long stateChanges = 0;            // H messages that changed a stock's state
+    long long checksum = 0;
     std::vector<unsigned long long> snapTimes;   // when to print the target's book
     for (int h = 8; h <= 40; h++)
         snapTimes.push_back((unsigned long long)h * 1800 * 1000000000ULL);
@@ -302,53 +341,76 @@ int main(int argc, char* argv[])
         int locate = readBE(m, 1, 2);
         char t = m[0];
         unsigned long long ts = readBE(m, 5, 6);
-        while(nextSnap < (int)snapTimes.size() && ts >= snapTimes[nextSnap])
+        if (mode == ALL)
         {
-            if(targetLocate >= 0)
-                printTop(books[targetLocate], target, timeStr(snapTimes[nextSnap]));
-            std::cout << "Time: " << timeStr(snapTimes[nextSnap]) << " messages: " << messages << " no.of Orders: "
-                      << orders.size() << " TotalLevels:" << countLevels(books) << " Executions since the last line: " 
-                      << execs <<"\n";
-            execs = 0;
-            ++nextSnap;
+            while(nextSnap < (int)snapTimes.size() && ts >= snapTimes[nextSnap])
+            {
+                if(targetLocate >= 0)
+                    printTop(books[targetLocate], target, timeStr(snapTimes[nextSnap]));
+                std::cout << "Time: " << timeStr(snapTimes[nextSnap]) << " messages: " << messages << " no.of Orders: "
+                        << orders.size() << " TotalLevels:" << countLevels(books) << " Executions since the last line: " 
+                        << execs <<"\n";
+                execs = 0;
+                ++nextSnap;
+            }
         }
         messages++;
+        if (mode == READ)
+        {
+            checksum += locate;
+            continue;
+        }
+
         if (t == 'A')
         {
             AddOrder a = decodeAdd(m);
-            applyAdd(orders, books, a.orderRef, locate, a.side, a.price, a.shares, err);
+            checksum += a.orderRef;
+            if (mode >= MAP) 
+                applyAdd(orders, books, a.orderRef, locate, a.side, a.price, a.shares, err);
         }
         else if (t == 'F')
         {
             AddOrderMPID f = decodeAddMPID(m);
-            applyAdd(orders, books, f.a.orderRef, locate, f.a.side, f.a.price, f.a.shares, err);
+            checksum += f.a.orderRef;
+            if (mode >= MAP) 
+                applyAdd(orders, books, f.a.orderRef, locate, f.a.side, f.a.price, f.a.shares, err);
         }
         else if (t == 'E')
         {
             execs++;
             ExecuteOrder e = decodeExecute(m);
-            applyReduce(orders, books, e.orderRef, e.executedShares, err);
+            checksum += e.orderRef;
+            if (mode >= MAP) 
+                applyReduce(orders, books, e.orderRef, e.executedShares, err);
         }
         else if (t == 'C')
         {
             execs++;
             ExecuteWithPrice c = decodeExecuteWithPrice(m);
-            applyReduce(orders, books, c.e.orderRef, c.e.executedShares, err);
+            checksum += c.e.orderRef;
+            if (mode >= MAP) 
+                applyReduce(orders, books, c.e.orderRef, c.e.executedShares, err);
         }
         else if (t == 'X')
         {
             CancelOrder c = decodeCancel(m);
-            applyReduce(orders, books, c.orderRef, c.cancelledShares, err);
+            checksum += c.orderRef;
+            if (mode >= MAP) 
+                applyReduce(orders, books, c.orderRef, c.cancelledShares, err);
         }
         else if (t == 'D')
         {
             DeleteOrder d = decodeDelete(m);
-            applyDelete(orders, books, d.orderRef, err);
+            checksum += d.orderRef;
+            if (mode >= MAP) 
+                applyDelete(orders, books, d.orderRef, err);
         }
         else if (t == 'U')
         {
             ReplaceOrder r = decodeReplace(m);
-            applyReplace(orders, books, r.oldOrderRef, r.newOrderRef, r.shares, r.price, err);
+            checksum += r.newOrderRef;
+            if (mode >= MAP) 
+                applyReplace(orders, books, r.oldOrderRef, r.newOrderRef, r.shares, r.price, err);
         }
         else if (t == 'R')
         {
@@ -382,6 +444,11 @@ int main(int argc, char* argv[])
         {
             std::cout << timeStr(ts) << " event letter " << m[11] << "\n";
         }
+
+        if (mode != ALL)
+        {
+            continue;
+        }
         if(t == 'A' || t == 'F' || t == 'E' || t == 'C' || t == 'X' || t == 'D' || t == 'U')
         {
             if(tradingState[locate] == 'T')
@@ -408,12 +475,14 @@ int main(int argc, char* argv[])
 
     }
 
+   
     std::cout << "Messages: " << messages << "\n";
     std::cout << "Live orders at the end: " << orders.size() << "\n";
     std::cout << "Errors: unknown id " << err.unknownId
-              << ", too many shares " << err.tooMany
-              << ", duplicate id " << err.duplicateId
-              << ", level missing " << err.levelMissing << "\n";
+            << ", too many shares " << err.tooMany
+            << ", duplicate id " << err.duplicateId
+            << ", level missing " << err.levelMissing << "\n";
+    std::cout << "Checksum: " << checksum << "\n";
 
     // Check 1: every share in the order map is on exactly one level, and nothing else is.
     long long orderShares = 0;
@@ -444,21 +513,21 @@ int main(int argc, char* argv[])
             else
                 crossedNotTrading++;
             std::cout << "CROSSED: " << stockName[loc] << " (locate " << loc
-                      << ", authenticity " << authenticity[loc] << ")  best bid "
-                      << b.bids.rbegin()->first / 10000.0 << "  best ask "
-                      << b.asks.begin()->first / 10000.0 << "  state " << tradingState[loc]
-                      << " reason '" << stateReason[loc] << "'\n";
+                    << ", authenticity " << authenticity[loc] << ")  best bid "
+                    << b.bids.rbegin()->first / 10000.0 << "  best ask "
+                    << b.asks.begin()->first / 10000.0 << "  state " << tradingState[loc]
+                    << " reason '" << stateReason[loc] << "'\n";
         }
     }
     std::cout << "Shares in order map: " << orderShares << ", shares on levels: " << levelShares
-              << (orderShares == levelShares ? "  (match)" : "  MISMATCH!") << "\n";
+            << (orderShares == levelShares ? "  (match)" : "  MISMATCH!") << "\n";
     std::cout << "Stocks with orders: " << stocksWithOrders << ", price levels: " << levelCount
-              << ", crossed books: " << crossedStocks << "\n";
+            << ", crossed books: " << crossedStocks << "\n";
     std::cout << "Crossed while trading: " << crossedTrading << " (should be 0)"
-              << ", crossed while not trading: " << crossedNotTrading << "\n";
+            << ", crossed while not trading: " << crossedNotTrading << "\n";
     std::cout << "While running: crossed while trading " << crossedEvents << " (should be 0)"
-              << ", crossed at resume " << crossedAtResume
-              << ", state changes " << stateChanges << "\n";
+            << ", crossed at resume " << crossedAtResume
+            << ", state changes " << stateChanges << "\n";
     std::cout << "ClearingEvents: " << clearingEvents << "\n";
 
     // Show the top 5 levels on each side for the target stock.
@@ -466,7 +535,7 @@ int main(int argc, char* argv[])
     {
         StockBook& b = books[targetLocate];
         std::cout << "\n" << target << " at the end (" << b.bids.size() << " bid levels, "
-                  << b.asks.size() << " ask levels)\n";
+                << b.asks.size() << " ask levels)\n";
         std::vector<Levels::iterator> topAsks;
         int n = 0;
         for (Levels::iterator it = b.asks.begin(); it != b.asks.end() && n < 5; ++it, ++n)
